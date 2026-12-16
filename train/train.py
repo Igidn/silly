@@ -2,9 +2,14 @@
 
 Usage
 -----
+    # synthetic smoke (no data needed)
     python -m train.train --synthetic --steps 20 --run-dir runs/smoke
+    # real packed stream, explicit files (backwards compatible)
     python -m train.train --tokens tok.npy --offsets offsets.npy \
         --variant silly-loop --seq-len 4096 --run-dir runs/silly-loop
+    # real packed stream from data-v1/train (+ data-v1/val if present)
+    python -m train.train --data-dir data-v1 --variant silly-loop \
+        --seq-len 4096 --run-dir runs/silly-loop
     python -m train.train ... --resume latest
 
 What the loop does, per optimizer step:
@@ -30,6 +35,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -89,7 +95,8 @@ def stack_micro_batches(plan: BatchPlan, step: int):
     return {k: jnp.asarray(np.stack([b[k] for b in per_rank])) for k in BATCH_KEYS}
 
 
-def load_array(path: str):
+def load_array(path: str | os.PathLike[str]):
+    path = str(path)
     if path.endswith(".npy"):
         return np.load(path, mmap_mode="r")
     # Raw packed-stream fallback: the dataset pipeline (s3_pack.py, tok-mix-v2)
@@ -433,6 +440,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--loss-mask", help="optional per-token loss mask (.npy)")
     parser.add_argument("--synthetic", action="store_true",
                         help="use the synthetic stream instead of files")
+    parser.add_argument("--data-dir", type=Path, default=Path("data-v1"),
+                        help="root dir containing train/ and val/ packed streams "
+                             "(default: data-v1)")
+    parser.add_argument("--train-dir", type=Path, default=None,
+                        help="override train stream dir (default: <data-dir>/train)")
+    parser.add_argument("--val-dir", type=Path, default=None,
+                        help="override val stream dir (default: <data-dir>/val)")
     parser.add_argument("--variant", default="silly-loop",
                         choices=["silly-loop", "silly-base"])
     parser.add_argument("--seq-len", type=int, default=4_096)
@@ -489,23 +503,64 @@ def main(argv=None) -> int:
     print(f"jax {jax.__version__} devices {jax.device_count()} "
           f"{[d.platform for d in jax.devices()]}", flush=True)
 
-    if args.synthetic:
-        stream = synthetic_stream(seq_len=cfg.data.seq_len, seed=cfg.seed)
-    else:
-        if not args.tokens or not args.offsets:
-            raise SystemExit("--tokens and --offsets are required (or --synthetic)")
-        loss_mask = load_array(args.loss_mask) if args.loss_mask else None
-        stream = PackedTokenStream(
-            load_array(args.tokens), load_array(args.offsets),
-            cfg.data.seq_len, loss_mask=loss_mask,
+    def _load_stream(tokens_path, offsets_path, loss_mask_path, seq_len):
+        """Build a PackedTokenStream from tokens/offsets (+ optional loss mask)."""
+        return PackedTokenStream(
+            load_array(tokens_path),
+            load_array(offsets_path),
+            seq_len,
+            loss_mask=load_array(loss_mask_path) if loss_mask_path else None,
         )
 
-    n_val = int(stream.n_rows * args.val_fraction)
-    if n_val > 0:
-        train_rows = RowSubset(stream, 0, stream.n_rows - n_val)
-        val_rows = RowSubset(stream, stream.n_rows - n_val, stream.n_rows)
+    def _optional(path):
+        return path if path is not None and Path(path).exists() else None
+
+    if args.synthetic:
+        train_stream = synthetic_stream(seq_len=cfg.data.seq_len, seed=cfg.seed)
+        val_stream = None
+    elif args.tokens or args.offsets:
+        # Explicit single-stream mode (backwards compatible).
+        if not args.tokens or not args.offsets:
+            raise SystemExit("--tokens and --offsets are required (or --synthetic)")
+        train_stream = _load_stream(
+            args.tokens, args.offsets, args.loss_mask, cfg.data.seq_len,
+        )
+        val_stream = None
     else:
-        train_rows, val_rows = stream, None
+        # Default mode: read from data-v1/train (+ data-v1/val if present).
+        # These directories are not part of the repo; they are provisioned on
+        # the training machine (they deliberately do not exist here).
+        train_dir = args.train_dir or (args.data_dir / "train")
+        val_dir = args.val_dir or (args.data_dir / "val")
+        train_tok, train_off = train_dir / "tokens.npy", train_dir / "offsets.npy"
+        if not train_tok.exists() or not train_off.exists():
+            raise SystemExit(
+                f"missing train stream: {train_tok} and {train_off} "
+                f"(use --synthetic or pass --tokens/--offsets)"
+            )
+        train_stream = _load_stream(
+            train_tok, train_off,
+            _optional(args.loss_mask or (train_dir / "loss_mask.npy")),
+            cfg.data.seq_len,
+        )
+        val_stream = None
+        val_tok, val_off = val_dir / "tokens.npy", val_dir / "offsets.npy"
+        if val_tok.exists() and val_off.exists():
+            val_stream = _load_stream(
+                val_tok, val_off,
+                _optional(val_dir / "loss_mask.npy"),
+                cfg.data.seq_len,
+            )
+
+    if val_stream is not None:
+        train_rows, val_rows = train_stream, val_stream
+    else:
+        n_val = int(train_stream.n_rows * args.val_fraction)
+        if n_val > 0:
+            train_rows = RowSubset(train_stream, 0, train_stream.n_rows - n_val)
+            val_rows = RowSubset(train_stream, train_stream.n_rows - n_val, train_stream.n_rows)
+        else:
+            train_rows, val_rows = train_stream, None
 
     train_plan = BatchPlan(
         train_rows, cfg.data.global_batch_rows, cfg.data.micro_batch,
