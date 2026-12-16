@@ -92,8 +92,10 @@ def stack_micro_batches(plan: BatchPlan, step: int):
 def load_array(path: str):
     if path.endswith(".npy"):
         return np.load(path, mmap_mode="r")
-    # raw packed stream fallback: the pipeline writes uint32 token streams
-    return np.memmap(path, dtype=np.uint32, mode="r")
+    # Raw packed-stream fallback: the dataset pipeline (s3_pack.py, tok-mix-v2)
+    # writes uint16 token streams (vocab 49,154 < 65,536). Verified on
+    # nn@192.168.0.111:/home/nn/ai/dataset-pipeline/tok-mix-v2 (137 uint16 bins).
+    return np.memmap(path, dtype=np.uint16, mode="r")
 
 
 # ---------------------------------------------------------------------------
@@ -426,7 +428,7 @@ def train(
 # ---------------------------------------------------------------------------
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="silly trainer (JAX, pmap)")
-    parser.add_argument("--tokens", help="packed token stream (.npy)")
+    parser.add_argument("--tokens", help="packed token stream (.npy or raw uint16 .bin, see transfer/merge_tokmix.py)")
     parser.add_argument("--offsets", help="document start offsets (.npy)")
     parser.add_argument("--loss-mask", help="optional per-token loss mask (.npy)")
     parser.add_argument("--synthetic", action="store_true",
