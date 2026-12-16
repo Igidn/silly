@@ -503,6 +503,17 @@ def main(argv=None) -> int:
     print(f"jax {jax.__version__} devices {jax.device_count()} "
           f"{[d.platform for d in jax.devices()]}", flush=True)
 
+    _dev_platforms = {d.platform for d in jax.devices()}
+    _has_gpu = any(p in ("gpu", "cuda") for p in _dev_platforms)
+    if not _has_gpu:
+        raise SystemExit(
+            "no GPU device found for JAX (platforms: "
+            f"{sorted(_dev_platforms)}). Training on CPU is not supported here — "
+            "unset VIRTUAL_ENV and run `uv sync --extra cuda` so the project .venv "
+            "picks up the CUDA jaxlib, then re-run."
+        )
+    n_dev = jax.local_device_count()
+
     def _load_stream(tokens_path, offsets_path, loss_mask_path, seq_len):
         """Build a PackedTokenStream from tokens/offsets (+ optional loss mask)."""
         return PackedTokenStream(
@@ -512,8 +523,27 @@ def main(argv=None) -> int:
             loss_mask=load_array(loss_mask_path) if loss_mask_path else None,
         )
 
-    def _optional(path):
-        return path if path is not None and Path(path).exists() else None
+    def _find_tokens(stream_dir: Path) -> Path | None:
+        """Locate the packed token stream in a data dir (`.npy` or raw `.bin`)."""
+        for name in ("tokens.npy", "tokens.bin", "tokens"):
+            p = stream_dir / name
+            if p.exists():
+                return p
+        return None
+
+    def _find_offsets(stream_dir: Path) -> Path | None:
+        p = stream_dir / "offsets.npy"
+        return p if p.exists() else None
+
+    def _find_loss_mask(stream_dir: Path, override) -> Path | None:
+        if override is not None:
+            p = Path(override)
+            return p if p.exists() else None
+        for name in ("loss_mask.npy", "loss_mask.bin"):
+            p = stream_dir / name
+            if p.exists():
+                return p
+        return None
 
     if args.synthetic:
         train_stream = synthetic_stream(seq_len=cfg.data.seq_len, seed=cfg.seed)
@@ -532,23 +562,25 @@ def main(argv=None) -> int:
         # the training machine (they deliberately do not exist here).
         train_dir = args.train_dir or (args.data_dir / "train")
         val_dir = args.val_dir or (args.data_dir / "val")
-        train_tok, train_off = train_dir / "tokens.npy", train_dir / "offsets.npy"
-        if not train_tok.exists() or not train_off.exists():
+        train_tok = _find_tokens(train_dir)
+        train_off = _find_offsets(train_dir)
+        if train_tok is None or train_off is None:
             raise SystemExit(
-                f"missing train stream: {train_tok} and {train_off} "
-                f"(use --synthetic or pass --tokens/--offsets)"
+                f"missing train stream in {train_dir}: expected tokens.npy/tokens.bin "
+                f"and offsets.npy (use --synthetic or pass --tokens/--offsets)"
             )
         train_stream = _load_stream(
             train_tok, train_off,
-            _optional(args.loss_mask or (train_dir / "loss_mask.npy")),
+            _find_loss_mask(train_dir, args.loss_mask),
             cfg.data.seq_len,
         )
         val_stream = None
-        val_tok, val_off = val_dir / "tokens.npy", val_dir / "offsets.npy"
-        if val_tok.exists() and val_off.exists():
+        val_tok = _find_tokens(val_dir)
+        val_off = _find_offsets(val_dir)
+        if val_tok is not None and val_off is not None:
             val_stream = _load_stream(
                 val_tok, val_off,
-                _optional(val_dir / "loss_mask.npy"),
+                _find_loss_mask(val_dir, args.loss_mask),
                 cfg.data.seq_len,
             )
 
