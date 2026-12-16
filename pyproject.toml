@@ -10,6 +10,7 @@ dependencies = [
 [project.optional-dependencies]
 cpu = ["jax[cpu]==0.12.1"]
 cuda = ["jax[cuda12]==0.12.1"]
+wandb = ["wandb>=0.17.0"]
 
 [dependency-groups]
 dev = ["pytest==9.2.0"]

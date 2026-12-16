@@ -63,6 +63,45 @@ from .optim import (
 BATCH_KEYS = ("ids", "labels", "seg", "weight")
 
 
+def _load_env(path: str | os.PathLike[str] = ".env") -> None:
+    """Load ``KEY=VALUE`` lines from a ``.env`` file without clobbering existing env vars."""
+    p = Path(path)
+    if not p.exists():
+        return
+    for raw in p.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def make_wandb_logger(project: str | None = None,
+                      entity: str | None = None,
+                      name: str | None = None,
+                      config: dict | None = None,
+                      enabled: bool = True):
+    """Return a ``row -> None`` callback that logs to wandb, or a no-op.
+
+    Requires ``WANDB_API_KEY`` to be set (e.g. via ``.env``) when enabled.
+    """
+    if not enabled:
+        return lambda row: None
+    try:
+        import wandb
+    except ImportError as exc:
+        raise ImportError(
+            "wandb logging requested but the `wandb` package is not installed. "
+            "Install it with `uv add --group dev wandb` or `pip install wandb`."
+        ) from exc
+    wandb.init(project=project, entity=entity, name=name, config=config,
+               reinit=True, allow_val_change=True)
+    return wandb.log
+
+
 # ---------------------------------------------------------------------------
 # data helpers
 # ---------------------------------------------------------------------------
@@ -247,6 +286,7 @@ def train(
     resume: str | None = None,
     eval_batches: int = 4,
     log=None,
+    wandb_log=None,
     stop_after_step: int | None = None,
 ) -> dict:
     n_dev = jax.local_device_count()
@@ -265,6 +305,7 @@ def train(
     run_dir = Path(cfg.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     log = log or (lambda row: None)
+    wandb_log = wandb_log or (lambda row: None)
     log_path = run_dir / "metrics.jsonl"
 
     params = init_params(cfg.model, seed=cfg.seed)
@@ -363,9 +404,23 @@ def train(
         scale, clean_streak = update_loss_scale(finite, scale, clean_streak, cfg.optim)
         actual_end_step = step + 1
         t_tokens += cfg.data.tokens_per_step
+        tok_s = cfg.data.tokens_per_step / dt if dt > 0 else 0.0
+
+        # wandb: log every step
+        wandb_log({
+            "step": step,
+            "loss": loss,
+            "grad_norm": gnorm,
+            "lr": float(lr),
+            "loss_scale": float(scale),
+            "skipped": skipped,
+            "finite": finite,
+            "tokens": (step + 1) * cfg.data.tokens_per_step,
+            "tokens_per_sec": tok_s,
+            "step_ms": dt * 1e3,
+        })
 
         if cfg.log_every and (step % cfg.log_every == 0 or step == end_step - 1):
-            tok_s = cfg.data.tokens_per_step / dt if dt > 0 else 0.0
             row = {
                 "step": step,
                 "loss": loss,
@@ -460,6 +515,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--eval-every", type=int, default=250)
     parser.add_argument("--checkpoint-every", type=int, default=250)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--wandb-project", default=None,
+                        help="wandb project name (enables wandb logging)")
+    parser.add_argument("--wandb-entity", default=None, help="wandb entity/team")
+    parser.add_argument("--wandb-name", default=None, help="wandb run name")
+    parser.add_argument("--no-wandb", action="store_true",
+                        help="disable wandb even if --wandb-project is set")
     parser.add_argument("--no-window-kernel", action="store_true",
                         help="use the explicit [B,1,S,S] mask reference path")
     parser.add_argument("--no-remat", action="store_true")
@@ -491,6 +552,7 @@ def config_from_args(args: argparse.Namespace) -> TrainConfig:
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    _load_env(".env")
     cfg = config_from_args(args)
     if cfg.run_dir is None:
         cfg = replace(cfg, run_dir=f"runs/{cfg.variant}")
@@ -499,6 +561,15 @@ def main(argv=None) -> int:
     Path(cfg.run_dir).mkdir(parents=True, exist_ok=True)
     with open(Path(cfg.run_dir) / "config.json", "w") as fh:
         json.dump(asdict(cfg), fh, indent=2, default=str)
+
+    wandb_enabled = bool(args.wandb_project) and not args.no_wandb
+    wandb_logger = make_wandb_logger(
+        project=args.wandb_project,
+        entity=args.wandb_entity,
+        name=args.wandb_name,
+        config=asdict(cfg),
+        enabled=wandb_enabled,
+    )
 
     print(f"jax {jax.__version__} devices {jax.device_count()} "
           f"{[d.platform for d in jax.devices()]}", flush=True)
@@ -609,7 +680,7 @@ def main(argv=None) -> int:
           f"accum {cfg.data.accum_steps} tokens/step {cfg.data.tokens_per_step}",
           flush=True)
     train(cfg, train_plan, val_plan, resume=args.resume,
-          eval_batches=args.eval_batches)
+          eval_batches=args.eval_batches, wandb_log=wandb_logger)
     return 0
 
 
