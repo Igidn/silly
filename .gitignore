@@ -1,2 +1,11 @@
-# Ignore all markdown files
-*.md
+# Local spec/agent docs (not tracked)
+/AGENT.md
+/reports/
+
+# Local tooling artifacts
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+runs/
+.DS_Store
