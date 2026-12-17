@@ -494,7 +494,7 @@ SEQ_LEN = 4_096                 # 4096 | 8192
 TOTAL_STEPS = None              # None -> config default (4769)
 SEED = 42
 RUN_DIR = None                  # None -> runs/<variant>
-LOG_EVERY = 10
+LOG_EVERY = 1
 EVAL_EVERY = 250
 CHECKPOINT_EVERY = 250
 EVAL_BATCHES = 4
@@ -515,7 +515,7 @@ OFFSETS = None
 LOSS_MASK = None
 
 # wandb (only WANDB_API_KEY comes from .env; everything else hardcoded)
-WANDB_PROJECT = None            # set a project name to enable wandb
+WANDB_PROJECT = "silly"         # wandb enabled by default; set None to disable
 WANDB_ENTITY = None
 WANDB_NAME = None
 
