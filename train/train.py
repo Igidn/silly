@@ -32,8 +32,6 @@ a pure function of (step, seed).
 
 from __future__ import annotations
 
-import argparse
-import ast
 import json
 import os
 import time
@@ -488,90 +486,91 @@ def train(
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# Hardcoded run configuration — edit here. There are no command-line args.
 # ---------------------------------------------------------------------------
-def parse_args(argv=None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="silly trainer (JAX, pmap)")
-    parser.add_argument("--tokens", help="packed token stream (.npy or raw uint16 .bin, see transfer/merge_tokmix.py)")
-    parser.add_argument("--offsets", help="document start offsets (.npy)")
-    parser.add_argument("--loss-mask", help="optional per-token loss mask (.npy)")
-    parser.add_argument("--synthetic", action="store_true",
-                        help="use the synthetic stream instead of files")
-    parser.add_argument("--data-dir", type=Path, default=Path("data-v1"),
-                        help="root dir containing train/ and val/ packed streams "
-                             "(default: data-v1)")
-    parser.add_argument("--train-dir", type=Path, default=None,
-                        help="override train stream dir (default: <data-dir>/train)")
-    parser.add_argument("--val-dir", type=Path, default=None,
-                        help="override val stream dir (default: <data-dir>/val)")
-    parser.add_argument("--variant", default="silly-loop",
-                        choices=["silly-loop", "silly-base"])
-    parser.add_argument("--seq-len", type=int, default=4_096)
-    parser.add_argument("--steps", type=int, default=None,
-                        help="total optimizer steps (also sets the LR schedule horizon)")
-    parser.add_argument("--run-dir", default=None)
-    parser.add_argument("--resume", default=None, help="'latest' or a checkpoint path")
-    parser.add_argument("--val-fraction", type=float, default=0.01)
-    parser.add_argument("--eval-batches", type=int, default=4)
-    parser.add_argument("--log-every", type=int, default=10)
-    parser.add_argument("--eval-every", type=int, default=250)
-    parser.add_argument("--checkpoint-every", type=int, default=250)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--wandb-project", default=None,
-                        help="wandb project name (enables wandb logging)")
-    parser.add_argument("--wandb-entity", default=None, help="wandb entity/team")
-    parser.add_argument("--wandb-name", default=None, help="wandb run name")
-    parser.add_argument("--no-wandb", action="store_true",
-                        help="disable wandb even if --wandb-project is set")
-    parser.add_argument("--no-window-kernel", action="store_true",
-                        help="use the explicit [B,1,S,S] mask reference path "
-                             "(same as --attn-impl explicit)")
-    parser.add_argument("--attn-impl", default=None,
-                        choices=["chunked", "kernel", "explicit"],
-                        help="attention path (default: chunked tiled kernel; "
-                             "see reports/attn-chunked.md)")
-    parser.add_argument("--attn-block-q", type=int, default=None,
-                        help="query rows per chunked-attention tile (default 512)")
-    parser.add_argument("--attn-block-k", type=int, default=None,
-                        help="key rows per chunked-attention tile (default 512)")
-    parser.add_argument("--no-remat", action="store_true")
-    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                        help="override nested config, e.g. model__dim=768")
-    return parser.parse_args(argv)
+
+VARIANT = "silly-loop"          # silly-loop | silly-base
+SEQ_LEN = 4_096                 # 4096 | 8192
+TOTAL_STEPS = None              # None -> config default (4769)
+SEED = 42
+RUN_DIR = None                  # None -> runs/<variant>
+LOG_EVERY = 10
+EVAL_EVERY = 250
+CHECKPOINT_EVERY = 250
+EVAL_BATCHES = 4
+RESUME = None                   # None | "latest" | path
+VAL_FRACTION = 0.01
+REMAT = True
+ATTN_IMPL = "chunked"           # chunked | kernel | explicit
+ATTN_BLOCK_Q = 512
+ATTN_BLOCK_K = 512
+
+# Data source: "synthetic" | "files"
+DATA_SOURCE = "synthetic"
+DATA_DIR = Path("data-v1")
+TRAIN_DIR = None
+VAL_DIR = None
+TOKENS = None
+OFFSETS = None
+LOSS_MASK = None
+
+# wandb (only WANDB_API_KEY comes from .env; everything else hardcoded)
+WANDB_PROJECT = None            # set a project name to enable wandb
+WANDB_ENTITY = None
+WANDB_NAME = None
 
 
-def config_from_args(args: argparse.Namespace) -> TrainConfig:
-    cfg = train_config(args.variant, seq_len=args.seq_len, total_steps=args.steps)
-    overrides = {k: v for k, v in {
-        "seed": args.seed,
-        "log_every": args.log_every,
-        "eval_every": args.eval_every,
-        "checkpoint_every": args.checkpoint_every,
-        "remat": not args.no_remat,
-    }.items()}
-    if args.attn_impl:
-        overrides["attn_impl"] = args.attn_impl
-    if args.no_window_kernel:
-        overrides["attn_impl"] = "explicit"
-    if args.attn_block_q:
-        overrides["attn_block_q"] = args.attn_block_q
-    if args.attn_block_k:
-        overrides["attn_block_k"] = args.attn_block_k
-    if args.run_dir:
-        overrides["run_dir"] = args.run_dir
-    for item in args.set:
-        key, _, value = item.partition("=")
-        try:
-            overrides[key] = ast.literal_eval(value)
-        except (ValueError, SyntaxError):
-            overrides[key] = value
-    return cfg.with_overrides(**overrides)
+def _find_tokens(stream_dir: Path) -> Path | None:
+    """Locate the packed token stream in a data dir (`.npy` or raw `.bin`)."""
+    for name in ("tokens.npy", "tokens.bin", "tokens"):
+        p = stream_dir / name
+        if p.exists():
+            return p
+    return None
+
+
+def _find_offsets(stream_dir: Path) -> Path | None:
+    p = stream_dir / "offsets.npy"
+    return p if p.exists() else None
+
+
+def _find_loss_mask(stream_dir: Path, override) -> Path | None:
+    if override is not None:
+        p = Path(override)
+        return p if p.exists() else None
+    for name in ("loss_mask.npy", "loss_mask.bin"):
+        p = stream_dir / name
+        if p.exists():
+            return p
+    return None
+
+
+def _load_stream(tokens_path, offsets_path, loss_mask_path, seq_len):
+    """Build a PackedTokenStream from tokens/offsets (+ optional loss mask)."""
+    return PackedTokenStream(
+        load_array(tokens_path),
+        load_array(offsets_path),
+        seq_len,
+        loss_mask=load_array(loss_mask_path) if loss_mask_path else None,
+    )
 
 
 def main(argv=None) -> int:
-    args = parse_args(argv)
+    del argv  # no args accepted
     _load_env(".env")
-    cfg = config_from_args(args)
+
+    cfg = train_config(VARIANT, seq_len=SEQ_LEN, total_steps=TOTAL_STEPS)
+    cfg = cfg.with_overrides(
+        seed=SEED,
+        run_dir=RUN_DIR,
+        log_every=LOG_EVERY,
+        eval_every=EVAL_EVERY,
+        checkpoint_every=CHECKPOINT_EVERY,
+        remat=REMAT,
+        attn_impl=ATTN_IMPL,
+        attn_block_q=ATTN_BLOCK_Q,
+        attn_block_k=ATTN_BLOCK_K,
+    )
     if cfg.run_dir is None:
         cfg = replace(cfg, run_dir=f"runs/{cfg.variant}")
     # the batch layout must match the devices pmap will actually use
@@ -580,11 +579,11 @@ def main(argv=None) -> int:
     with open(Path(cfg.run_dir) / "config.json", "w") as fh:
         json.dump(asdict(cfg), fh, indent=2, default=str)
 
-    wandb_enabled = bool(args.wandb_project) and not args.no_wandb
+    wandb_enabled = bool(WANDB_PROJECT)
     wandb_logger = make_wandb_logger(
-        project=args.wandb_project,
-        entity=args.wandb_entity,
-        name=args.wandb_name,
+        project=WANDB_PROJECT,
+        entity=WANDB_ENTITY,
+        name=WANDB_NAME,
         config=asdict(cfg),
         enabled=wandb_enabled,
     )
@@ -603,64 +602,22 @@ def main(argv=None) -> int:
         )
     n_dev = jax.local_device_count()
 
-    def _load_stream(tokens_path, offsets_path, loss_mask_path, seq_len):
-        """Build a PackedTokenStream from tokens/offsets (+ optional loss mask)."""
-        return PackedTokenStream(
-            load_array(tokens_path),
-            load_array(offsets_path),
-            seq_len,
-            loss_mask=load_array(loss_mask_path) if loss_mask_path else None,
-        )
-
-    def _find_tokens(stream_dir: Path) -> Path | None:
-        """Locate the packed token stream in a data dir (`.npy` or raw `.bin`)."""
-        for name in ("tokens.npy", "tokens.bin", "tokens"):
-            p = stream_dir / name
-            if p.exists():
-                return p
-        return None
-
-    def _find_offsets(stream_dir: Path) -> Path | None:
-        p = stream_dir / "offsets.npy"
-        return p if p.exists() else None
-
-    def _find_loss_mask(stream_dir: Path, override) -> Path | None:
-        if override is not None:
-            p = Path(override)
-            return p if p.exists() else None
-        for name in ("loss_mask.npy", "loss_mask.bin"):
-            p = stream_dir / name
-            if p.exists():
-                return p
-        return None
-
-    if args.synthetic:
+    if DATA_SOURCE == "synthetic":
         train_stream = synthetic_stream(seq_len=cfg.data.seq_len, seed=cfg.seed)
         val_stream = None
-    elif args.tokens or args.offsets:
-        # Explicit single-stream mode (backwards compatible).
-        if not args.tokens or not args.offsets:
-            raise SystemExit("--tokens and --offsets are required (or --synthetic)")
-        train_stream = _load_stream(
-            args.tokens, args.offsets, args.loss_mask, cfg.data.seq_len,
-        )
-        val_stream = None
-    else:
-        # Default mode: read from data-v1/train (+ data-v1/val if present).
-        # These directories are not part of the repo; they are provisioned on
-        # the training machine (they deliberately do not exist here).
-        train_dir = args.train_dir or (args.data_dir / "train")
-        val_dir = args.val_dir or (args.data_dir / "val")
-        train_tok = _find_tokens(train_dir)
-        train_off = _find_offsets(train_dir)
+    elif DATA_SOURCE == "files":
+        train_dir = Path(TRAIN_DIR) if TRAIN_DIR is not None else (DATA_DIR / "train")
+        val_dir = Path(VAL_DIR) if VAL_DIR is not None else (DATA_DIR / "val")
+        train_tok = Path(TOKENS) if TOKENS is not None else _find_tokens(train_dir)
+        train_off = Path(OFFSETS) if OFFSETS is not None else _find_offsets(train_dir)
         if train_tok is None or train_off is None:
             raise SystemExit(
                 f"missing train stream in {train_dir}: expected tokens.npy/tokens.bin "
-                f"and offsets.npy (use --synthetic or pass --tokens/--offsets)"
+                f"and offsets.npy"
             )
         train_stream = _load_stream(
             train_tok, train_off,
-            _find_loss_mask(train_dir, args.loss_mask),
+            Path(LOSS_MASK) if LOSS_MASK is not None else _find_loss_mask(train_dir, None),
             cfg.data.seq_len,
         )
         val_stream = None
@@ -669,14 +626,16 @@ def main(argv=None) -> int:
         if val_tok is not None and val_off is not None:
             val_stream = _load_stream(
                 val_tok, val_off,
-                _find_loss_mask(val_dir, args.loss_mask),
+                _find_loss_mask(val_dir, None),
                 cfg.data.seq_len,
             )
+    else:
+        raise ValueError(f"unknown DATA_SOURCE {DATA_SOURCE!r} (synthetic|files)")
 
     if val_stream is not None:
         train_rows, val_rows = train_stream, val_stream
     else:
-        n_val = int(train_stream.n_rows * args.val_fraction)
+        n_val = int(train_stream.n_rows * VAL_FRACTION)
         if n_val > 0:
             train_rows = RowSubset(train_stream, 0, train_stream.n_rows - n_val)
             val_rows = RowSubset(train_stream, train_stream.n_rows - n_val, train_stream.n_rows)
@@ -697,8 +656,8 @@ def main(argv=None) -> int:
     print(f"rows train {train_rows.n_rows} val {val_rows.n_rows if val_rows else 0} "
           f"accum {cfg.data.accum_steps} tokens/step {cfg.data.tokens_per_step}",
           flush=True)
-    train(cfg, train_plan, val_plan, resume=args.resume,
-          eval_batches=args.eval_batches, wandb_log=wandb_logger)
+    train(cfg, train_plan, val_plan, resume=RESUME,
+          eval_batches=EVAL_BATCHES, wandb_log=wandb_logger)
     return 0
 
 

@@ -26,10 +26,10 @@ def test_global_batch_is_one_million_tokens(seq_len, rows, micro):
     assert cfg.data.accum_steps == rows // (micro * cfg.data.n_devices)
 
 
-def test_base_microbatch_is_eight():
+def test_base_microbatch_is_sixteen():
     cfg = train_config("silly-base")
-    assert cfg.data.micro_batch == 8
-    assert cfg.data.accum_steps == 16
+    assert cfg.data.micro_batch == 16
+    assert cfg.data.accum_steps == 8
 
 
 def test_data_config_rejects_indivisible_batch():

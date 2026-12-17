@@ -251,15 +251,18 @@ def train_config(
 ) -> TrainConfig:
     """Full locked config for a variant at a phase length.
 
-    ``micro_batch`` is OOM-driven, not a knob: base fits 8 @4096, loop fits 4
-    (measured in reports/jax-gpu-smoke.md). The anneal (8192) uses 4 for both
-    until measured otherwise (design.md §2 marks the 8192 phase unmeasured).
+    ``micro_batch`` is OOM-driven, not a knob: silly-base fits 16 @4096 on V100
+    (16 GB), silly-loop fits 4 (measured in reports/jax-gpu-smoke.md on T4).
+    The anneal (8192) uses 4 for both until measured otherwise
+    (design.md §2 marks the 8192 phase unmeasured).
     """
     model = model_config(variant, seq_len)
+    # Hardcoded microbatch: silly-base runs mb=16/GPU (V100 has the headroom;
+    # silly-loop stays mb=4). No CLI knob — change here, not in args.
     if seq_len >= 8_192:
         micro_batch = 4
     else:
-        micro_batch = 8 if model.n_loops == 1 else 4
+        micro_batch = 16 if model.n_loops == 1 else 4
     # global batch is 1,048,576 tokens in both phases: 256x4096, 128x8192
     global_batch_rows = 256 if seq_len <= 4_096 else 128
     data = DataConfig(
