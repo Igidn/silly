@@ -1,27 +1,3 @@
-"""Muon + AdamW optimizer utilities for the silly trainer.
-
-Implements the locked optimizer recipe from ``reports/design.md`` §2 and
-``reports/loop-design.md``:
-
-- **Muon** on the shared 2-D body matrices (``q/k/v/o/gate/up/down``), fp32
-  Newton-Schulz orthogonalisation, Moonlight RMS match (``consistent_rms=0.2``),
-  nesterov momentum and decoupled weight decay.  The body matrices are shared
-  across loop applications, so the gradient this sees is already the *sum* over
-  the 4 applications (autograd sums shared-weight gradients); there is no
-  per-loop handling here.
-- **AdamW** on everything else (tied embedding/head, RMSNorm gains, loop
-  embedding, per-loop LayerScale), applied through ``optax.apply_updates``.
-  Never assign optax ``.update()`` output as parameters -- it returns the
-  update vector, not the new parameters (``reports/incidents.md``).
-- One shared cosine LR (linear warmup, then cosine to ``min_lr_ratio``).
-- Global-norm gradient clipping and the static loss-scale state machine.
-
-All parameter math is fp32.  Every function is pure and safe inside
-``jax.jit`` / ``pmap`` (no Python branching on traced values, no globals).
-"""
-
-from __future__ import annotations
-
 import math
 
 import jax
@@ -45,25 +21,12 @@ __all__ = [
     "update_loss_scale",
 ]
 
-# Suffixes of the 2-D transformer-body matrices that go to Muon.
 BODY_TAGS = ("_q", "_k", "_v", "_o", "_gate", "_up", "_down")
 
-# Names that are always AdamW even when 2-D: the tied embedding/head, norm
-# gains, the loop embedding, and the per-loop LayerScale tables.
 _ADAMW_NAME_TAGS = ("embed", "head", "norm", "loop_emb", "attn_scale", "mlp_scale")
 
 
-# ---------------------------------------------------------------------------
-# Parameter partition
-# ---------------------------------------------------------------------------
 def is_muon_param(name: str, value) -> bool:
-    """True iff ``value`` is a 2-D body matrix that Muon should own.
-
-    The split rule (``reports/design.md`` §2, verified in the one-step test):
-    Muon = 2-D matrices whose name ends with a :data:`BODY_TAGS` suffix.  The
-    tied embedding/head, RMSNorm gains, loop embedding and LayerScale scalars
-    are AdamW.  1-D (or scalar) parameters are *never* Muon.
-    """
     if jnp.ndim(value) != 2:
         return False
     if not name.endswith(BODY_TAGS):
@@ -72,7 +35,6 @@ def is_muon_param(name: str, value) -> bool:
 
 
 def partition_params(params: dict) -> tuple[dict, dict]:
-    """Split ``params`` into ``(muon, adamw)`` preserving insertion order."""
     muon: dict = {}
     adamw: dict = {}
     for name, value in params.items():
@@ -84,13 +46,9 @@ def partition_params(params: dict) -> tuple[dict, dict]:
 
 
 def count_params(tree) -> int:
-    """Total number of scalar elements in a (possibly nested) pytree."""
     return int(sum(int(jnp.size(leaf)) for leaf in jax.tree_util.tree_leaves(tree)))
 
 
-# ---------------------------------------------------------------------------
-# Muon
-# ---------------------------------------------------------------------------
 def zeropower_ns(g, steps: int = 5, coeffs=(3.4445, -4.775, 2.0315)):
     """Keller Jordan Newton-Schulz orthogonalisation in fp32.
 
@@ -147,9 +105,6 @@ def muon_update(params: dict, grads: dict, buf: dict, lr, cfg: OptimConfig):
     return new_params, new_buf
 
 
-# ---------------------------------------------------------------------------
-# AdamW
-# ---------------------------------------------------------------------------
 def make_adamw(cfg: OptimConfig):
     """AdamW with ``learning_rate=1.0``.
 
@@ -183,9 +138,6 @@ def adamw_apply(params, grads, state, lr, cfg: OptimConfig):
     return new_params, new_state
 
 
-# ---------------------------------------------------------------------------
-# LR schedule
-# ---------------------------------------------------------------------------
 def cosine_lr(step, cfg: OptimConfig):
     """Linear warmup ``0 -> lr`` then cosine ``lr -> lr*min_lr_ratio``.
 
@@ -209,9 +161,6 @@ def cosine_lr(step, cfg: OptimConfig):
     return jnp.where(s < warmup, warm, cosine)
 
 
-# ---------------------------------------------------------------------------
-# Gradient utilities
-# ---------------------------------------------------------------------------
 def clip_by_global_norm(grads, clip: float):
     """Clip a pytree of gradients to a global L2 norm.
 
@@ -226,13 +175,14 @@ def clip_by_global_norm(grads, clip: float):
         jnp.float32(0.0),
     )
     global_norm = jnp.sqrt(norm_sq)
-    coef = jnp.minimum(1.0, jnp.asarray(clip, dtype=jnp.float32) / (global_norm + 1e-12))
+    coef = jnp.minimum(
+        1.0, jnp.asarray(clip, dtype=jnp.float32) / (global_norm + 1e-12)
+    )
     clipped = jax.tree_util.tree_map(lambda g: (g * coef).astype(g.dtype), grads)
     return clipped, global_norm, coef
 
 
 def tree_all_finite(tree):
-    """``True`` iff every element of every leaf is finite (jax scalar bool)."""
     return jax.tree_util.tree_reduce(
         lambda acc, x: acc & jnp.all(jnp.isfinite(x)),
         tree,
@@ -240,9 +190,6 @@ def tree_all_finite(tree):
     )
 
 
-# ---------------------------------------------------------------------------
-# Static loss scale
-# ---------------------------------------------------------------------------
 def update_loss_scale(finite, scale: float, clean_streak: int, cfg: OptimConfig):
     """Advance the static-loss-scale state machine.
 
@@ -268,7 +215,7 @@ def update_loss_scale(finite, scale: float, clean_streak: int, cfg: OptimConfig)
     grow = (next_streak % interval) == 0
 
     new_scale = jnp.where(finite, jnp.where(grow, grown, scale), backed_off)
-    new_streak = jnp.where(
-        finite, next_streak % interval, jnp.int32(0)
-    ).astype(jnp.int32)
+    new_streak = jnp.where(finite, next_streak % interval, jnp.int32(0)).astype(
+        jnp.int32
+    )
     return new_scale, new_streak
