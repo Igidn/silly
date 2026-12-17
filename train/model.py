@@ -175,20 +175,21 @@ _NEG = -1e30  # masked logit; finite so a fully-masked tile cannot produce NaN
 def attention_tiles(seq_len: int, window: int | None, block_q: int, block_k: int) -> int:
     """Number of ``[block_q, block_k]`` score tiles the chunked path computes.
 
-    The inner loop is a static-length ``lax.scan`` (reverse-mode needs a static
-    trip count) padded to the widest query block, so this is
-    ``n_query_blocks * max_tiles_per_query_block``. Dense attention is always
-    ``ceil(S/block_q) * ceil(S/block_k)``. Reported in
-    ``reports/attn-chunked.md``.
+    Each query block of ``block_q`` rows attends to one contiguous key span:
+    ``window - 1 + block_q`` tokens for SWA layers, the whole sequence for global
+    layers. Dense attention is always ``ceil(S/block_q) * ceil(S/block_k)``.
+    Reported in ``reports/attn-chunked.md``.
     """
     bq = max(1, min(int(block_q), int(seq_len)))
     bk = max(1, min(int(block_k), int(seq_len)))
-    widest = 0
-    for qs in range(0, seq_len, bq):
-        qe = min(qs + bq, seq_len)
-        lo = 0 if window is None else max(0, qs - window + 1)
-        widest = max(widest, max(0, (-(-qe // bk)) - (lo // bk)))
-    return -(-seq_len // bq) * widest
+    span = _key_span(seq_len, window, bq, bk)
+    return -(-seq_len // bq) * (span // bk)
+
+
+def _key_span(seq_len: int, window: int | None, block_q: int, block_k: int) -> int:
+    """Static key-span length per query block (multiple of ``block_k``)."""
+    need = int(seq_len) if window is None else int(window) - 1 + int(block_q)
+    return min(int(seq_len), -(-need // block_k) * block_k) or int(block_k)
 
 
 def chunked_attention(
@@ -200,19 +201,16 @@ def chunked_attention(
     with ``N % K == 0``), all fp16 in the trainer. ``seg`` is ``[B, S]`` int32
     document ids; query ``i`` may only attend key ``j`` in the same document.
 
-    Two nested loops keep every intermediate bounded:
+    One ``lax.scan`` over query blocks of ``block_q`` rows. Each block attends
+    to a single contiguous key span of ``_key_span(...)`` tokens:
+    ``[q_start - (W-1), q_end]`` for SWA layers, ``[0, S]`` for global layers.
+    There is deliberately no inner scan over key tiles: a nested scan's carry
+    chain is saved by reverse-mode and cost 222 GB of HLO temps at the real
+    shape (see ``reports/attn-chunked.md``), whereas the outer scan's residuals
+    are only the small per-block inputs/outputs.
 
-    - outer ``lax.scan`` over query blocks of ``block_q`` rows;
-    - inner ``lax.scan`` over the key tiles of ``[q_start - (W-1), q_end]``
-      (``[0, q_end]`` when ``window`` is ``None``), with an online
-      (running-max) softmax. The trip count is static because reverse-mode
-      cannot differentiate a dynamic-bound loop; tiles outside a block's range
-      are masked out.
-
-    Peak score memory is ``B * block_q * N * block_k`` fp32 instead of
-    ``B * N * S * S``, and out-of-window key tiles are never even gathered, so
-    SWA layers visit ``ceil((W-1+block_q)/block_k)`` tiles per query block while
-    global layers visit the whole causal prefix.
+    Peak score memory is ``B * block_q * N * span`` fp32 (0.4 GB at the locked
+    shape for a global layer) instead of ``B * N * S * S``.
 
     Returns ``[B, T, N, H]`` in ``q.dtype``.
     """
@@ -249,70 +247,51 @@ def chunked_attention(
         seg_k = seg
         valid_k = valid
 
-    # widest key range any query tile needs -> the static inner trip count
-    widest = 0
-    for qs in range(0, t_pad, block_q):
-        qe = min(qs + block_q, S)
-        lo = 0 if window is None else max(0, qs - window + 1)
-        widest = max(widest, max(0, (-(-qe // block_k)) - (lo // block_k)))
-    widest = max(widest, 1)
+    span = _key_span(S, window, block_q, block_k)
+    max_start = s_pad - span                         # start is clamped into range
 
-    qg = q.reshape(B, n_qb, block_q, K, G, H)      # [B, n_qb, bq, K, G, H]
-    sq = seg_q.reshape(B, n_qb, block_q)           # [B, n_qb, bq]
+    qg = q.reshape(B, n_qb, block_q, K, G, H)         # [B, n_qb, bq, K, G, H]
+    sq = seg_q.reshape(B, n_qb, block_q)              # [B, n_qb, bq]
     qi = jnp.arange(block_q)
-    kj = jnp.arange(block_k)
+    kj = jnp.arange(span)
 
     def attn_block(carry, xs):
-        qt, sqb, bidx = xs                          # [B,bq,K,G,H] [B,bq] scalar
-        qpos = bidx * block_q + qi                  # [bq]
-        lo = 0 if window is None else jnp.maximum(0, bidx * block_q - (window - 1))
-        hi = jnp.minimum(bidx * block_q + block_q, S)
-        kb0 = lo // block_k
-        n_tiles = -(-hi // block_k) - kb0           # active tiles for this block
+        qt, sqb, bidx = xs                           # [B,bq,K,G,H] [B,bq] scalar
 
-        def tile(state, j):
-            m, l, acc = state
-            kb = kb0 + j
-            active = j < n_tiles                        # j is an offset, not an index
-            # clamp so dynamic_slice stays in bounds; inactive tiles are masked
-            start = jnp.minimum(kb, n_kb - 1) * block_k
-            kt = jax.lax.dynamic_slice(k, (0, start, 0, 0), (B, block_k, K, H))
-            vt = jax.lax.dynamic_slice(v, (0, start, 0, 0), (B, block_k, K, H))
-            sk = jax.lax.dynamic_slice(seg_k, (0, start), (B, block_k))
-            kpos = start + kj                       # [bk]
+        def core(qt):
+            qpos = bidx * block_q + qi                # [bq]
+            lo = 0 if window is None else jnp.maximum(0, bidx * block_q - (window - 1))
+            start = jnp.minimum(lo, max_start)        # traced, always in bounds
+            kpos = start + kj                        # [span]
 
-            allowed = kpos[None, :] <= qpos[:, None]            # causal [bq,bk]
+            allowed = kpos[None, :] <= qpos[:, None]          # causal [bq,span]
             if window is not None:
                 allowed = allowed & ((qpos[:, None] - kpos[None, :]) < window)
-            allowed = allowed & (kpos < S)[None, :] & active     # padded/inactive
+            allowed = allowed & (kpos < S)[None, :]
+            kt = jax.lax.dynamic_slice(k, (0, start, 0, 0), (B, span, K, H))
+            vt = jax.lax.dynamic_slice(v, (0, start, 0, 0), (B, span, K, H))
+            sk = jax.lax.dynamic_slice(seg_k, (0, start), (B, span))
             mask = (sqb[:, :, None] == sk[:, None, :]) & allowed[None, :, :]
             if valid_k is not None:
-                kv = jax.lax.dynamic_slice(valid_k, (0, start), (B, block_k))
+                kv = jax.lax.dynamic_slice(valid_k, (0, start), (B, span))
                 mask = mask & kv[:, None, :]
 
             logits = jnp.einsum(
                 "BQKGH,BSKH->BQKGS", qt, kt, preferred_element_type=jnp.float32,
             ) * scale
             logits = jnp.where(mask[:, :, None, None, :], logits, _NEG)
-
-            m_new = jnp.maximum(m, jnp.max(logits, axis=-1, keepdims=True))
-            alpha = jnp.exp(m - m_new)
-            p = jnp.exp(logits - m_new)
-            l = l * alpha + jnp.sum(p, axis=-1, keepdims=True)
-            acc = acc * alpha + jnp.einsum(
+            # one span per block -> a plain softmax, no online-softmax carry
+            p = jax.nn.softmax(logits, axis=-1)
+            out = jnp.einsum(
                 "BQKGS,BSKH->BQKGH", p.astype(dtype), vt,
                 preferred_element_type=jnp.float32,
             )
-            return (m_new, l, acc), None
+            return out.astype(dtype).reshape(B, block_q, N, H)
 
-        state = (
-            jnp.full((B, block_q, K, G, 1), _NEG, jnp.float32),
-            jnp.zeros((B, block_q, K, G, 1), jnp.float32),
-            jnp.zeros((B, block_q, K, G, H), jnp.float32),
-        )
-        (_, l, acc), _ = jax.lax.scan(tile, state, jnp.arange(widest))
-        l = jnp.where(l > 0, l, jnp.ones_like(l))
-        return carry, (acc / l).astype(dtype).reshape(B, block_q, N, H)
+        # Checkpoint the body: otherwise scan's VJP stacks every iteration's
+        # residuals (the [B,bq,K,G,span] logits/probs) into one [n_qb, ...]
+        # buffer -- 130 GiB of HLO temps at the locked shape.
+        return carry, jax.checkpoint(core)(qt)
 
     _, out = jax.lax.scan(
         attn_block,

@@ -99,3 +99,15 @@ def test_optim_config_validates(kwargs):
 
 def test_default_micro_batch_is_four():
     assert DataConfig().micro_batch == 4
+
+
+def test_attention_impl_is_validated():
+    cfg = TrainConfig(variant="silly-loop")
+    assert cfg.attn_impl == "chunked"           # the trainer's fast path
+    assert cfg.attn_block_q >= 1 and cfg.attn_block_k >= 1
+    with pytest.raises(ValueError):
+        TrainConfig(variant="silly-loop", attn_impl="nope")
+    with pytest.raises(ValueError):
+        TrainConfig(variant="silly-loop", attn_block_q=0)
+    assert cfg.with_overrides(attn_impl="explicit").attn_impl == "explicit"
+
