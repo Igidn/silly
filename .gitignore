@@ -2,6 +2,14 @@
 /AGENT.md
 /reports/
 
+# Local-only tooling (kept off remote / out of history)
+/userspace_ssh.py
+/setup_ssh_keys.py
+/transfer/
+/scripts/
+/kaggle/
+/probe/
+
 # Local tooling artifacts
 .venv/
 __pycache__/
