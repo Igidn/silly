@@ -169,7 +169,6 @@ def make_masks(
 # ---------------------------------------------------------------------------
 # chunked (flash-style) attention
 # ---------------------------------------------------------------------------
-_NEG = -1e30  # masked logit; finite so a fully-masked tile cannot produce NaN
 
 
 def attention_tiles(seq_len: int, window: int | None, block_q: int, block_k: int) -> int:
@@ -204,10 +203,10 @@ def chunked_attention(
     One ``lax.scan`` over query blocks of ``block_q`` rows. Each block attends
     to a single contiguous key span of ``_key_span(...)`` tokens:
     ``[q_start - (W-1), q_end]`` for SWA layers, ``[0, S]`` for global layers.
-    There is deliberately no inner scan over key tiles: a nested scan's carry
-    chain is saved by reverse-mode and cost 222 GB of HLO temps at the real
-    shape (see ``reports/attn-chunked.md``), whereas the outer scan's residuals
-    are only the small per-block inputs/outputs.
+    There is deliberately no inner scan over key tiles: reverse-mode stacks a
+    scan body's residuals for every iteration (measured 138.8 GB of HLO temps
+    at the real shape, see ``reports/attn-chunked.md``), whereas here the scan
+    body is checkpointed and only the small per-block inputs/outputs survive.
 
     Peak score memory is ``B * block_q * N * span`` fp32 (0.4 GB at the locked
     shape for a global layer) instead of ``B * N * S * S``.
@@ -279,18 +278,23 @@ def chunked_attention(
             logits = jnp.einsum(
                 "BQKGH,BSKH->BQKGS", qt, kt, preferred_element_type=jnp.float32,
             ) * scale
-            logits = jnp.where(mask[:, :, None, None, :], logits, _NEG)
-            # one span per block -> a plain softmax, no online-softmax carry
-            p = jax.nn.softmax(logits, axis=-1)
+            # Fewest possible passes over the big [B,bq,K,G,span] tensor:
+            # 1) max over *all* entries (masked ones too, so exp never overflows),
+            # 2) one fused exp+where+cast writing fp16 p, 3) one sum over p.
+            # Normalising the output by l (below) avoids a pass over p.
+            max_all = jnp.max(logits, axis=-1, keepdims=True)
+            p = jnp.where(mask[:, :, None, None, :], jnp.exp(logits - max_all), 0.0)
+            p = p.astype(dtype)
+            l = jnp.sum(p.astype(jnp.float32), axis=-1, keepdims=True)
             out = jnp.einsum(
-                "BQKGS,BSKH->BQKGH", p.astype(dtype), vt,
-                preferred_element_type=jnp.float32,
+                "BQKGS,BSKH->BQKGH", p, vt, preferred_element_type=jnp.float32,
             )
-            return out.astype(dtype).reshape(B, block_q, N, H)
+            l = jnp.where(l > 0, l, jnp.ones_like(l))
+            return (out / l).astype(dtype).reshape(B, block_q, N, H)
 
         # Checkpoint the body: otherwise scan's VJP stacks every iteration's
         # residuals (the [B,bq,K,G,span] logits/probs) into one [n_qb, ...]
-        # buffer -- 130 GiB of HLO temps at the locked shape.
+        # buffer -- 138.8 GB of HLO temps at the locked shape.
         return carry, jax.checkpoint(core)(qt)
 
     _, out = jax.lax.scan(
