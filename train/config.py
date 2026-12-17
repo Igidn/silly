@@ -179,10 +179,10 @@ class TrainConfig:
     eval_every: int = 250
     checkpoint_every: int = 250
     keep_last_checkpoints: int = 2
-    # Attention path (reports/attn-chunked.md). "chunked" is the tiled
-    # flash-style kernel: bounded score memory and real SWA savings on
-    # pre-Ampere GPUs. "kernel"/"explicit" are the reference paths.
-    attn_impl: str = "chunked"
+    # Attention path. "kernel" uses XLA Flash Attention via
+    # jax.nn.dot_product_attention (fastest on Ampere+). "chunked" is a
+    # custom tiled kernel for pre-Ampere GPUs; "explicit" is a reference.
+    attn_impl: str = "kernel"
     attn_block_q: int = 512          # query rows per tile
     attn_block_k: int = 512          # key rows per tile
     remat: bool = True

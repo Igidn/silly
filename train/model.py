@@ -20,14 +20,15 @@ packed document.
 
 Three attention paths, selected by ``make_masks`` / ``loss_parts`` (``attn_impl``):
 
-- ``"chunked"`` (default, trainer): :func:`chunked_attention`, a flash-style
-  tiled kernel. Scores never exist as a [B,N,S,S] tensor; SWA layers only visit
-  the key tiles that intersect ``[q_start-W+1, q_end]``, so the window is a real
-  FLOP *and* memory saving. This is the only path that is fast on pre-Ampere
-  GPUs (Volta/Turing have no fused flash attention).
-- ``"kernel"``: ``jax.nn.dot_product_attention`` with ``local_window_size``.
-  Its XLA implementation materialises the full fp32 [B,N,S,S] logits and applies
-  the window as a post-hoc mask, so the window saves nothing (see
+- ``"kernel"`` (default, trainer): ``jax.nn.dot_product_attention`` with
+  ``implementation="xla"``. Uses XLA's fused Flash Attention kernel for best
+  performance on Ampere+ GPUs (H100, A100, V100).
+- ``"chunked"``: :func:`chunked_attention`, a flash-style tiled kernel.
+  Scores never exist as a [B,N,S,S] tensor; SWA layers only visit the key tiles
+  that intersect ``[q_start-W+1, q_end]``. This is the only path that is fast
+  on pre-Ampere GPUs (Volta/Turing have no fused flash attention).
+- ``"explicit"``: full boolean mask reference path. Slowest and most memory
+  hungry; kept for correctness testing only (see
   ``reports/attn-chunked.md``). Kept as a reference / A-B control.
 - ``"explicit"``: full [B,1,S,S] boolean causal+window+segment mask. Correctness
   reference only -- it is the slowest and the most memory hungry.
@@ -484,7 +485,7 @@ def loss_parts(
 ):
     """(sum(w*ce), sum(w)) for one microbatch. ``weight`` excludes cross-doc targets.
 
-    ``attn_impl`` selects ``"chunked"`` (default for the trainer), ``"kernel"``
+    ``attn_impl`` selects ``"kernel"`` (default for the trainer), ``"chunked"``
     or ``"explicit"``; ``None`` derives it from ``window_kernel`` for backwards
     compatibility (see :func:`make_masks`).
     """

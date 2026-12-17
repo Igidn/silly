@@ -501,7 +501,7 @@ EVAL_BATCHES = 4
 RESUME = None                   # None | "latest" | path
 VAL_FRACTION = 0.01
 REMAT = True
-ATTN_IMPL = "chunked"           # chunked | kernel | explicit
+ATTN_IMPL = "kernel"            # kernel | chunked | explicit
 ATTN_BLOCK_Q = 512
 ATTN_BLOCK_K = 512
 

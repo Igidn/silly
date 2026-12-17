@@ -103,7 +103,7 @@ def test_default_micro_batch_is_four():
 
 def test_attention_impl_is_validated():
     cfg = TrainConfig(variant="silly-loop")
-    assert cfg.attn_impl == "chunked"           # the trainer's fast path
+    assert cfg.attn_impl == "kernel"            # XLA Flash Attention (fastest)
     assert cfg.attn_block_q >= 1 and cfg.attn_block_k >= 1
     with pytest.raises(ValueError):
         TrainConfig(variant="silly-loop", attn_impl="nope")
