@@ -47,9 +47,23 @@ import jax.numpy as jnp
 from .config import ModelConfig
 
 try:  # the policy the reference smoke uses (reports/design.md §4.1)
-    from jax.checkpoint_policies import dots_saveable as _REMAT_POLICY
+    from jax.checkpoint_policies import dots_saveable as _DOTS_SAVEABLE
 except Exception:  # pragma: no cover - older/newer jax
-    _REMAT_POLICY = None
+    _DOTS_SAVEABLE = None
+
+try:
+    from jax.checkpoint_policies import nothing_saveable as _NOTHING_SAVEABLE
+except Exception:  # pragma: no cover - older/newer jax
+    _NOTHING_SAVEABLE = None
+
+
+def _get_remat_policy(cfg: ModelConfig):
+    """Return the remat policy callable for the given config."""
+    if cfg.remat_policy == "dots_saveable":
+        return _DOTS_SAVEABLE
+    if cfg.remat_policy == "nothing_saveable":
+        return _NOTHING_SAVEABLE
+    return None
 
 CE_CHUNK = 512  # rows per CE chunk (reports/design.md §2)
 
@@ -417,6 +431,8 @@ def _block(params, x, layer: int, loop: int, cfg: ModelConfig, cos, sin, masks):
 def forward(params, ids, masks, cfg: ModelConfig, cos, sin, remat: bool = True):
     """Hidden states [B,S,D] after all loop applications and the final norm."""
     x = params["embed"][ids]
+    policy = _get_remat_policy(cfg) if remat else None
+    act_dtype = jnp.float16 if cfg.activation_dtype == "fp16" else jnp.float32
     for loop in range(cfg.n_loops):
         if cfg.is_looped:
             x = x + params["loop_emb"][loop]
@@ -425,13 +441,15 @@ def forward(params, ids, masks, cfg: ModelConfig, cos, sin, remat: bool = True):
                 _block, params, layer=layer, loop=loop,
                 cfg=cfg, cos=cos, sin=sin, masks=masks,
             )
-            if remat:
-                if _REMAT_POLICY is not None:
-                    x = jax.checkpoint(fn, policy=_REMAT_POLICY)(x)
-                else:
-                    x = jax.checkpoint(fn)(x)
+            if policy is not None:
+                x = jax.checkpoint(fn, policy=policy)(x)
+            elif remat:
+                x = jax.checkpoint(fn)(x)
             else:
                 x = fn(x)
+            # Cast activation storage dtype for remat residuals
+            if cfg.activation_dtype == "fp16":
+                x = x.astype(act_dtype)
     return rmsnorm(x, params["final_norm"], cfg.norm_eps)
 
 

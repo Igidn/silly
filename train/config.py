@@ -44,6 +44,9 @@ class ModelConfig:
     layer_scale_init: float = 0.1
     loop_emb_init: str = "zeros"     # "zeros" | "normal"
     seq_len: int = 4_096
+    # Memory/compute tradeoffs for loop variant (L=4)
+    remat_policy: str = "dots_saveable"   # "dots_saveable" | "nothing_saveable" | "off"
+    activation_dtype: str = "fp32"         # "fp32" | "fp16" (storage for remat residuals)
 
     def __post_init__(self) -> None:
         if self.vocab_size < 1:
@@ -68,6 +71,10 @@ class ModelConfig:
             raise ValueError(f"global_layers {self.global_layers} out of range")
         if self.window < 1:
             raise ValueError("window must be >= 1")
+        if self.remat_policy not in ("dots_saveable", "nothing_saveable", "off"):
+            raise ValueError(f"remat_policy {self.remat_policy!r} must be dots_saveable|nothing_saveable|off")
+        if self.activation_dtype not in ("fp32", "fp16"):
+            raise ValueError(f"activation_dtype {self.activation_dtype!r} must be fp32|fp16")
 
     @property
     def is_looped(self) -> bool:
@@ -240,7 +247,12 @@ def model_config(variant: str = "silly-loop", seq_len: int = 4_096) -> ModelConf
     if variant == "silly-base":
         return ModelConfig(n_loops=1, seq_len=seq_len)
     if variant == "silly-loop":
-        return ModelConfig(n_loops=4, seq_len=seq_len)
+        # Loop variant: more aggressive checkpointing to fit larger microbatch
+        return ModelConfig(
+            n_loops=4, seq_len=seq_len,
+            remat_policy="nothing_saveable",
+            activation_dtype="fp16",
+        )
     raise ValueError(f"unknown variant {variant!r}")
 
 
@@ -251,18 +263,18 @@ def train_config(
 ) -> TrainConfig:
     """Full locked config for a variant at a phase length.
 
-    ``micro_batch`` is OOM-driven, not a knob: silly-base fits 16 @4096 on V100
-    (16 GB), silly-loop fits 4 (measured in reports/jax-gpu-smoke.md on T4).
+    ``micro_batch`` is OOM-driven, not a knob: silly-base fits 8 @4096 on V100
+    (16 GB) with kernel path, silly-loop fits 4 (measured in reports/jax-gpu-smoke.md).
     The anneal (8192) uses 4 for both until measured otherwise
     (design.md §2 marks the 8192 phase unmeasured).
     """
     model = model_config(variant, seq_len)
-    # Hardcoded microbatch: silly-base runs mb=16/GPU (V100 has the headroom;
-    # silly-loop stays mb=4). No CLI knob — change here, not in args.
+    # Hardcoded microbatch: silly-base runs mb=8/GPU (kernel path OOMs at 16 on V100);
+    # silly-loop stays mb=4. No CLI knob — change here, not in args.
     if seq_len >= 8_192:
         micro_batch = 4
     else:
-        micro_batch = 16 if model.n_loops == 1 else 4
+        micro_batch = 8 if model.n_loops == 1 else 4
     # global batch is 1,048,576 tokens in both phases: 256x4096, 128x8192
     global_batch_rows = 256 if seq_len <= 4_096 else 128
     data = DataConfig(
