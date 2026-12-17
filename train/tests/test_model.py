@@ -17,8 +17,10 @@ import jax.numpy as jnp
 from train.config import ModelConfig, train_config
 from train.model import (
     apply_rope,
+    attention_tiles,
     build_rope,
     causal_segment_mask,
+    chunked_attention,
     forward,
     init_params,
     loss_fn,
@@ -267,3 +269,138 @@ def test_loop_application_changes_representation():
     h1 = forward(params, ids, masks, replace(TINY, n_loops=1), cos, sin, remat=False)
     h2 = forward(params, ids, masks, TINY, cos, sin, remat=False)
     assert not np.allclose(np.asarray(h1), np.asarray(h2), atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# chunked attention (the trainer's default path)
+# ---------------------------------------------------------------------------
+def _numpy_attention(q, k, v, seg, window=None):
+    """Explicit fp32 reference for chunked_attention (q [B,T,N,H], k/v [B,S,K,H])."""
+    B, T, N, H = q.shape
+    S, K = k.shape[1], k.shape[2]
+    G = N // K
+    scale = 1.0 / np.sqrt(H)
+    out = np.zeros((B, T, N, H), np.float32)
+    for b in range(B):
+        for t in range(T):
+            lo = 0 if window is None else max(0, t - window + 1)
+            keys = [
+                j for j in range(lo, min(t, S - 1) + 1)
+                if seg[b, j] == seg[b, t]
+            ]
+            for n in range(N):
+                kk = n // G
+                if not keys:
+                    continue
+                scores = np.array([q[b, t, n] @ k[b, j, kk] for j in keys]) * scale
+                w = np.exp(scores - scores.max())
+                w /= w.sum()
+                out[b, t, n] = sum(wi * v[b, j, kk] for wi, j in zip(w, keys))
+    return out
+
+
+@pytest.mark.parametrize("window", [None, 1, 3, 8])
+@pytest.mark.parametrize("block_q,block_k", [(4, 4), (8, 4), (4, 8), (16, 16), (3, 5)])
+def test_chunked_attention_matches_numpy_reference(window, block_q, block_k):
+    rng = np.random.default_rng(0)
+    B, T, N, K, H = 2, 12, 4, 2, 8
+    q = rng.normal(size=(B, T, N, H)).astype(np.float16)
+    k = rng.normal(size=(B, T, K, H)).astype(np.float16)
+    v = rng.normal(size=(B, T, K, H)).astype(np.float16)
+    seg = np.zeros((B, T), np.int32)
+    seg[:, 7:] = 1
+    seg[1, :] = 0  # batch 1 is a single document
+
+    got = np.asarray(chunked_attention(
+        jnp.asarray(q), jnp.asarray(k), jnp.asarray(v), jnp.asarray(seg),
+        window=window, block_q=block_q, block_k=block_k,
+    ), dtype=np.float32)
+    want = _numpy_attention(q.astype(np.float32), k.astype(np.float32),
+                            v.astype(np.float32), seg, window)
+    assert got.shape == (B, T, N, H)
+    np.testing.assert_allclose(got, want, atol=2e-3, rtol=2e-3)
+
+
+def test_chunked_attention_respects_padding_mask():
+    rng = np.random.default_rng(1)
+    B, T, N, K, H = 1, 8, 2, 1, 4
+    q = rng.normal(size=(B, T, N, H)).astype(np.float16)
+    k = rng.normal(size=(B, T, K, H)).astype(np.float16)
+    v = rng.normal(size=(B, T, K, H)).astype(np.float16)
+    seg = np.zeros((B, T), np.int32)
+    valid = np.ones((B, T), bool)
+    valid[:, 2:4] = False           # two interior key columns are padding
+
+    got = np.asarray(chunked_attention(
+        jnp.asarray(q), jnp.asarray(k), jnp.asarray(v), jnp.asarray(seg),
+        valid=jnp.asarray(valid), block_q=4, block_k=4,
+    ), dtype=np.float32)
+    want = np.zeros((B, T, N, H), np.float32)
+    for t in range(T):
+        keys = [j for j in range(0, t + 1) if valid[0, j]]
+        for n in range(N):
+            kk = n // (N // K)
+            scores = np.array([q[0, t, n] @ k[0, j, kk] for j in keys]) / np.sqrt(H)
+            w = np.exp(scores - scores.max())
+            w /= w.sum()
+            want[0, t, n] = sum(wi * v[0, j, kk] for wi, j in zip(w, keys))
+    np.testing.assert_allclose(got, want, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.parametrize("block_q,block_k", [(4, 4), (8, 8)])
+def test_chunked_loss_matches_explicit_reference(block_q, block_k):
+    ids, labels, seg, weight = tiny_batch(seed=11)
+    params = init_params(TINY, seed=0)
+    cos, sin = build_rope(ids.shape[1], TINY.head_dim, TINY.rope_theta)
+    chunked = loss_fn(
+        params, ids, labels, weight, seg, TINY, cos, sin, remat=False,
+        attn_impl="chunked", block_q=block_q, block_k=block_k,
+    )
+    explicit = loss_fn(
+        params, ids, labels, weight, seg, TINY, cos, sin, remat=False,
+        attn_impl="explicit",
+    )
+    assert float(chunked) == pytest.approx(float(explicit), abs=2e-3)
+
+
+def test_chunked_gradients_are_finite():
+    ids, labels, seg, weight = tiny_batch(seed=2)
+    params = init_params(TINY, seed=0)
+    cos, sin = build_rope(ids.shape[1], TINY.head_dim, TINY.rope_theta)
+
+    def f(p):
+        return loss_fn(p, ids, labels, weight, seg, TINY, cos, sin,
+                       remat=False, attn_impl="chunked", block_q=4, block_k=4)
+
+    loss, grads = jax.value_and_grad(f)(params)
+    assert bool(jnp.isfinite(loss))
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+    assert float(jnp.max(jnp.abs(grads["l0_q"]))) > 0.0
+
+
+def test_chunked_documents_cannot_attend_across_boundary():
+    """Same isolation gate as the explicit path, through the chunked kernel."""
+    seq = 16
+    seg = jnp.asarray([[0] * (seq // 2) + [1] * (seq // 2)])
+    base = jnp.full((1, seq), 5, jnp.int32)
+    changed = base.at[:, : seq // 2].set(11)
+    params = init_params(TINY, seed=0)
+    cos, sin = build_rope(seq, TINY.head_dim, TINY.rope_theta)
+    masks = make_masks(seg, TINY, attn_impl="chunked", block_q=4, block_k=4)
+    h_base = forward(params, base, masks, TINY, cos, sin, remat=False)
+    h_changed = forward(params, changed, masks, TINY, cos, sin, remat=False)
+    a = slice(seq // 2, seq)
+    assert np.allclose(np.asarray(h_base[:, a]), np.asarray(h_changed[:, a]), atol=1e-5)
+    assert not np.allclose(
+        np.asarray(h_base[:, : seq // 2]), np.asarray(h_changed[:, : seq // 2]), atol=1e-5
+    )
+
+
+def test_attention_tile_counts_show_window_savings():
+    dense = (4096 // 512) ** 2                     # tiles the old path always computed
+    global_tiles = attention_tiles(4096, None, 512, 512)
+    swa_tiles = attention_tiles(4096, 1024, 512, 512)
+    assert global_tiles == dense                   # same work, bounded memory
+    assert swa_tiles == 8 * 3                      # 8 query blocks x 3 key tiles
+    assert swa_tiles < global_tiles
+

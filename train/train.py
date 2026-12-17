@@ -63,7 +63,7 @@ from .optim import (
 BATCH_KEYS = ("ids", "labels", "seg", "weight")
 
 
-def _load_env(path: str | os.PathLike[str] = ".env") -> None:
+def _load_env(path: str | os.PathLike[str] = ".env") -> None: # why not just use dot env ffs
     """Load ``KEY=VALUE`` lines from a ``.env`` file without clobbering existing env vars."""
     p = Path(path)
     if not p.exists():
@@ -91,7 +91,7 @@ def make_wandb_logger(project: str | None = None,
     if not enabled:
         return lambda row: None
     try:
-        import wandb
+        import wandb # just import it at the start bro no body cares
     except ImportError as exc:
         raise ImportError(
             "wandb logging requested but the `wandb` package is not installed. "
@@ -157,7 +157,8 @@ def make_train_step(cfg: TrainConfig):
         def micro_loss(pp, tok, lab, sg, wt):
             ce_sum, w_sum = loss_parts(
                 pp, tok, lab, wt, sg, mcfg, cos, sin,
-                remat=cfg.remat, window_kernel=cfg.use_window_kernel,
+                remat=cfg.remat, attn_impl=cfg.attn_impl,
+                block_q=cfg.attn_block_q, block_k=cfg.attn_block_k,
             )
             return ce_sum * scale, w_sum
 
@@ -248,7 +249,8 @@ def make_eval_step(cfg: TrainConfig):
             tok, lab, sg, wt = batch
             ce_sum, w_sum = loss_parts(
                 params, tok, lab, wt, sg, mcfg, cos, sin,
-                remat=False, window_kernel=cfg.use_window_kernel,
+                remat=False, attn_impl=cfg.attn_impl,
+                block_q=cfg.attn_block_q, block_k=cfg.attn_block_k,
             )
             return (carry[0] + ce_sum, carry[1] + w_sum), None
 
@@ -522,7 +524,16 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--no-wandb", action="store_true",
                         help="disable wandb even if --wandb-project is set")
     parser.add_argument("--no-window-kernel", action="store_true",
-                        help="use the explicit [B,1,S,S] mask reference path")
+                        help="use the explicit [B,1,S,S] mask reference path "
+                             "(same as --attn-impl explicit)")
+    parser.add_argument("--attn-impl", default=None,
+                        choices=["chunked", "kernel", "explicit"],
+                        help="attention path (default: chunked tiled kernel; "
+                             "see reports/attn-chunked.md)")
+    parser.add_argument("--attn-block-q", type=int, default=None,
+                        help="query rows per chunked-attention tile (default 512)")
+    parser.add_argument("--attn-block-k", type=int, default=None,
+                        help="key rows per chunked-attention tile (default 512)")
     parser.add_argument("--no-remat", action="store_true")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                         help="override nested config, e.g. model__dim=768")
@@ -536,9 +547,16 @@ def config_from_args(args: argparse.Namespace) -> TrainConfig:
         "log_every": args.log_every,
         "eval_every": args.eval_every,
         "checkpoint_every": args.checkpoint_every,
-        "use_window_kernel": not args.no_window_kernel,
         "remat": not args.no_remat,
     }.items()}
+    if args.attn_impl:
+        overrides["attn_impl"] = args.attn_impl
+    if args.no_window_kernel:
+        overrides["attn_impl"] = "explicit"
+    if args.attn_block_q:
+        overrides["attn_block_q"] = args.attn_block_q
+    if args.attn_block_k:
+        overrides["attn_block_k"] = args.attn_block_k
     if args.run_dir:
         overrides["run_dir"] = args.run_dir
     for item in args.set:

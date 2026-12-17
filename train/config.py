@@ -179,8 +179,12 @@ class TrainConfig:
     eval_every: int = 250
     checkpoint_every: int = 250
     keep_last_checkpoints: int = 2
-    # window-kernel fast path; the explicit-mask reference is the correctness gate
-    use_window_kernel: bool = True
+    # Attention path (reports/attn-chunked.md). "chunked" is the tiled
+    # flash-style kernel: bounded score memory and real SWA savings on
+    # pre-Ampere GPUs. "kernel"/"explicit" are the reference paths.
+    attn_impl: str = "chunked"
+    attn_block_q: int = 512          # query rows per tile
+    attn_block_k: int = 512          # key rows per tile
     remat: bool = True
 
     def __post_init__(self) -> None:
@@ -196,6 +200,12 @@ class TrainConfig:
             )
         if self.log_every < 1:
             raise ValueError("log_every must be >= 1")
+        if self.attn_impl not in ("chunked", "kernel", "explicit"):
+            raise ValueError(
+                f"attn_impl {self.attn_impl!r} must be chunked|kernel|explicit"
+            )
+        if self.attn_block_q < 1 or self.attn_block_k < 1:
+            raise ValueError("attn_block_q/attn_block_k must be >= 1")
 
     def with_overrides(self, **kwargs) -> "TrainConfig":
         """Replace nested configs with ``model__dim=...`` style keys."""
@@ -205,7 +215,9 @@ class TrainConfig:
             "log_every": self.log_every, "eval_every": self.eval_every,
             "checkpoint_every": self.checkpoint_every,
             "keep_last_checkpoints": self.keep_last_checkpoints,
-            "use_window_kernel": self.use_window_kernel, "remat": self.remat,
+            "attn_impl": self.attn_impl,
+            "attn_block_q": self.attn_block_q, "attn_block_k": self.attn_block_k,
+            "remat": self.remat,
         }
         for key, value in kwargs.items():
             if key in flat:
