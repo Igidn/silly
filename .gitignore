@@ -5,6 +5,7 @@
 # Local-only tooling (kept off remote / out of history)
 /userspace_ssh.py
 /setup_ssh_keys.py
+/install_tailscale.py
 /transfer/
 /scripts/
 /kaggle/
