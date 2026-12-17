@@ -431,8 +431,8 @@ def _block(params, x, layer: int, loop: int, cfg: ModelConfig, cos, sin, masks):
 def forward(params, ids, masks, cfg: ModelConfig, cos, sin, remat: bool = True):
     """Hidden states [B,S,D] after all loop applications and the final norm."""
     x = params["embed"][ids]
-    policy = _get_remat_policy(cfg) if remat else None
-    act_dtype = jnp.float16 if cfg.activation_dtype == "fp16" else jnp.float32
+    # Use simple checkpointing like the probe (no policy) to save memory on V100
+    use_remat = remat and cfg.remat_policy != "off"
     for loop in range(cfg.n_loops):
         if cfg.is_looped:
             x = x + params["loop_emb"][loop]
@@ -441,15 +441,10 @@ def forward(params, ids, masks, cfg: ModelConfig, cos, sin, remat: bool = True):
                 _block, params, layer=layer, loop=loop,
                 cfg=cfg, cos=cos, sin=sin, masks=masks,
             )
-            if policy is not None:
-                x = jax.checkpoint(fn, policy=policy)(x)
-            elif remat:
+            if use_remat:
                 x = jax.checkpoint(fn)(x)
             else:
                 x = fn(x)
-            # Cast activation storage dtype for remat residuals
-            if cfg.activation_dtype == "fp16":
-                x = x.astype(act_dtype)
     return rmsnorm(x, params["final_norm"], cfg.norm_eps)
 
 

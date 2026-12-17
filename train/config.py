@@ -71,8 +71,8 @@ class ModelConfig:
             raise ValueError(f"global_layers {self.global_layers} out of range")
         if self.window < 1:
             raise ValueError("window must be >= 1")
-        if self.remat_policy not in ("dots_saveable", "nothing_saveable", "off"):
-            raise ValueError(f"remat_policy {self.remat_policy!r} must be dots_saveable|nothing_saveable|off")
+        if self.remat_policy not in ("dots_saveable", "nothing_saveable", "simple", "off"):
+            raise ValueError(f"remat_policy {self.remat_policy!r} must be dots_saveable|nothing_saveable|simple|off")
         if self.activation_dtype not in ("fp32", "fp16"):
             raise ValueError(f"activation_dtype {self.activation_dtype!r} must be fp32|fp16")
 
@@ -247,11 +247,10 @@ def model_config(variant: str = "silly-loop", seq_len: int = 4_096) -> ModelConf
     if variant == "silly-base":
         return ModelConfig(n_loops=1, seq_len=seq_len)
     if variant == "silly-loop":
-        # Loop variant: more aggressive checkpointing to fit larger microbatch
+        # Loop variant: use simple checkpointing (no policy) to fit on V100 16GB
         return ModelConfig(
             n_loops=4, seq_len=seq_len,
-            remat_policy="nothing_saveable",
-            activation_dtype="fp16",
+            remat_policy="simple",
         )
     raise ValueError(f"unknown variant {variant!r}")
 
