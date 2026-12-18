@@ -404,3 +404,63 @@ def test_attention_tile_counts_show_window_savings():
     assert swa_tiles == 8 * 3                      # 8 query blocks x 3 key tiles
     assert swa_tiles < global_tiles
 
+
+def test_chunked_fp16_logits_close_to_fp32():
+    """fp16 QK logits (softmax still fp32) must stay near the fp32 path."""
+    rng = np.random.default_rng(3)
+    B, T, N, K, H = 2, 16, 4, 2, 8
+    q = jnp.asarray(rng.normal(size=(B, T, N, H)).astype(np.float16))
+    k = jnp.asarray(rng.normal(size=(B, T, K, H)).astype(np.float16))
+    v = jnp.asarray(rng.normal(size=(B, T, K, H)).astype(np.float16))
+    seg = jnp.zeros((B, T), jnp.int32).at[:, T // 2:].set(1)
+    got32 = chunked_attention(q, k, v, seg, window=4, block_q=4, block_k=4)
+    got16 = chunked_attention(q, k, v, seg, window=4, block_q=4, block_k=4,
+                              logit_dtype="fp16")
+    assert np.max(np.abs(np.asarray(got16, np.float32) - np.asarray(got32, np.float32))) < 0.02
+
+
+def test_remat_global_only_matches_all():
+    ids, labels, seg, weight = tiny_batch(seed=5)
+    params = init_params(TINY, seed=0)
+    cos, sin = build_rope(ids.shape[1], TINY.head_dim, TINY.rope_theta)
+
+    def make(remat):
+        return lambda p: loss_fn(p, ids, labels, weight, seg, TINY, cos, sin,
+                                 remat=remat, attn_impl="chunked", block_q=4, block_k=4)
+
+    loss_all, grads_all = jax.value_and_grad(make(True))(params)
+    loss_sel, grads_sel = jax.value_and_grad(make("global_only"))(params)
+    assert float(loss_sel) == pytest.approx(float(loss_all), abs=1e-5)
+    for g_all, g_sel in zip(jax.tree_util.tree_leaves(grads_all),
+                            jax.tree_util.tree_leaves(grads_sel)):
+        np.testing.assert_allclose(np.asarray(g_sel), np.asarray(g_all), atol=1e-5, rtol=1e-4)
+
+
+def test_ce_matches_manual_full_reference():
+    """Chunked CE (checkpointed scan) vs a direct full-logits computation."""
+    ids, labels, seg, weight = tiny_batch(seed=7)
+    params = init_params(TINY, seed=0)
+    cos, sin = build_rope(ids.shape[1], TINY.head_dim, TINY.rope_theta)
+
+    def manual(p):
+        masks = make_masks(seg, TINY, attn_impl="explicit")
+        hidden = forward(p, ids, masks, TINY, cos, sin, remat=False)
+        x = hidden.reshape(-1, TINY.dim).astype(jnp.float16)
+        logits = jnp.matmul(x, p["embed"].T.astype(jnp.float16)).astype(jnp.float32)
+        logp = jax.nn.log_softmax(logits, axis=-1)
+        y = labels.reshape(-1)
+        ce = -jnp.take_along_axis(logp, y[:, None], axis=-1)[:, 0]
+        w = weight.reshape(-1).astype(jnp.float32)
+        return jnp.sum(w * ce) / jnp.sum(w)
+
+    def chunked(p):
+        return loss_fn(p, ids, labels, weight, seg, TINY, cos, sin,
+                       remat=False, attn_impl="chunked", block_q=4, block_k=4)
+
+    want_loss, want_grads = jax.value_and_grad(manual)(params)
+    got_loss, got_grads = jax.value_and_grad(chunked)(params)
+    assert float(got_loss) == pytest.approx(float(want_loss), abs=1e-4)
+    for g_want, g_got in zip(jax.tree_util.tree_leaves(want_grads),
+                              jax.tree_util.tree_leaves(got_grads)):
+        np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_want), atol=1e-4, rtol=1e-3)
+

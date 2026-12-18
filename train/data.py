@@ -1,22 +1,3 @@
-"""Packed-token data pipeline for the silly trainer (pure NumPy).
-
-The packer (``s3_pack.py``) writes one flat token stream with an ``eos`` after
-every document plus ``offsets.npy`` (document starts).  :class:`PackedTokenStream`
-chunks that stream into fixed ``seq_len`` rows and derives, from the offsets
-alone, the segment ids used by the attention mask and the loss weights that stop
-the model from being trained to predict across a document boundary
-(AGENT.md R4 / §5.2).
-
-:class:`BatchPlan` turns a stream into a deterministic global-batch order.  The
-global batch is arranged as ``[accum, n_devices, micro_batch]`` so rank ``r``'s
-microbatch ``a`` is always the same rows no matter how many processes consume the
-step (AGENT.md §6.1 batching determinism).
-
-Nothing here imports JAX; the trainer converts these arrays at the boundary.
-"""
-
-from __future__ import annotations
-
 from collections.abc import Iterable
 
 import numpy as np
@@ -28,20 +9,6 @@ _ROW_KEYS = ("ids", "labels", "seg", "weight")
 
 
 class PackedTokenStream:
-    """A flat token stream + document start offsets, chunked into fixed rows.
-
-    ``tokens`` is a 1-D integer array (``np.memmap`` or ``np.ndarray``): documents
-    concatenated, each ending with its eos token.  ``offsets`` holds the int64
-    start position of every document (``offsets[0] == 0``, strictly increasing,
-    ``offsets[-1] < len(tokens)``); the last document ends at ``len(tokens)``.
-    ``seq_len`` is the row length ``S``.  ``loss_mask`` is an optional 1-D uint8
-    array aligned with ``tokens`` (1 = the token may be a training target, e.g.
-    assistant spans in SFT); ``None`` means all ones (pretraining).
-
-    Row ``r`` covers token indices ``[r*S, (r+1)*S)`` and predicts
-    ``tokens[r*S+1 : (r+1)*S+1]``, so the last row needs ``len(tokens) >= n_rows*S+1``.
-    """
-
     def __init__(
         self,
         tokens: np.ndarray,
@@ -100,11 +67,8 @@ class PackedTokenStream:
         stop = start + self.seq_len
         # np.array copies, so callers never get a view into the (memmapped) stream
         ids = np.array(self.tokens[start:stop], dtype=np.int32)
-        labels = np.array(self.tokens[start + 1:stop + 1], dtype=np.int32)
+        labels = np.array(self.tokens[start + 1 : stop + 1], dtype=np.int32)
 
-        # Doc index of every position start..stop (inclusive): the row's own
-        # positions and their shifted targets.  side="right" keeps a document's
-        # eos inside its own segment (it starts the next doc only after it).
         positions = np.arange(start, stop + 1, dtype=np.int64)
         seg_all = np.searchsorted(self.offsets, positions, side="right") - 1
         seg = seg_all[:-1].astype(np.int32)
@@ -113,7 +77,7 @@ class PackedTokenStream:
         if self.loss_mask is None:
             mask = np.ones(self.seq_len, dtype=np.float32)
         else:
-            mask = self.loss_mask[start + 1:stop + 1].astype(np.float32)
+            mask = self.loss_mask[start + 1 : stop + 1].astype(np.float32)
         weight = (mask * (target_seg == seg)).astype(np.float32)
 
         return {"ids": ids, "labels": labels, "seg": seg, "weight": weight}
@@ -134,23 +98,12 @@ class PackedTokenStream:
             }
 
         parts = [self.row(int(i)) for i in idx]
-        return {key: np.stack([part[key] for part in parts], axis=0) for key in _ROW_KEYS}
+        return {
+            key: np.stack([part[key] for part in parts], axis=0) for key in _ROW_KEYS
+        }
 
 
 class BatchPlan:
-    """Deterministic global-batch order over a :class:`PackedTokenStream`.
-
-    ``global_batch_rows`` (G) rows per optimizer step, laid out as
-    ``[accum, n_devices, micro_batch]``: rank ``r``'s microbatch ``a`` is
-    ``rows.reshape(accum, n_devices, mb)[a, r]``.  The G rows of a step do not
-    depend on ``n_devices`` -- the layout only changes how they are split -- so
-    1-process and 2-process runs see identical data (AGENT.md §6.1).
-
-    Epochs walk the stream in order: global position ``i`` is
-    ``epoch_order(i // n_rows)[i % n_rows]``, with ``epoch_order(e)`` the
-    permutation seeded by ``seed + e``.
-    """
-
     def __init__(
         self,
         dataset: PackedTokenStream,
@@ -228,12 +181,6 @@ def synthetic_stream(
     vocab_size: int = 49280,
     seed: int = 0,
 ) -> PackedTokenStream:
-    """Random eos-terminated packed stream, for the smoke trainer and tests.
-
-    Document lengths are uniform in ``[1, seq_len]``; content ids are drawn from
-    ``[1, vocab_size)`` and every document ends with eos (0).  Offsets are the
-    cumulative document starts.
-    """
     if n_docs < 1:
         raise ValueError("n_docs must be >= 1")
     if seq_len < 1:
@@ -250,7 +197,7 @@ def synthetic_stream(
     for i, length in enumerate(lengths):
         offsets[i] = cursor
         end = cursor + int(length)
-        tokens[cursor:end - 1] = rng.integers(
+        tokens[cursor : end - 1] = rng.integers(
             1, vocab_size, size=int(length) - 1, dtype=np.int32
         )
         tokens[end - 1] = 0  # eos

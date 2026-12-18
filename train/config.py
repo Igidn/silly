@@ -108,10 +108,17 @@ class OptimConfig:
     adam_weight_decay: float = 0.0
 
     # Static loss scale (fp16 protocol; reports/jax-gpu-smoke.md)
+    # min=0.00625 / interval=200 after NaN onsets at steps 394 (scale 4),
+    # ~1492 (scale 0.5), ~2523 and ~3869 (scale 0.1), ~4001 (scale 0.025) on V100
+    # (reports/v100-throughput.md): spiky batches overflow fp16 backward
+    # accumulation (dq/dk partial sums, layer-5 attention) at scale 4;
+    # finite at scale 1 (measured, row 210463). The floor must stay below
+    # the worst-row threshold as the model grows; episodes recur roughly
+    # every ~1000 steps as weights grow.
     loss_scale_init: float = 2_048.0
-    loss_scale_min: float = 4.0
+    loss_scale_min: float = 0.00625
     loss_scale_max: float = 16_384.0
-    loss_scale_growth_interval: int = 100   # clean steps between growth events
+    loss_scale_growth_interval: int = 200   # clean steps between growth events
     loss_scale_growth_factor: float = 1.2
     loss_scale_backoff_factor: float = 0.5
 
@@ -189,10 +196,14 @@ class TrainConfig:
     # Attention path. "kernel" uses XLA Flash Attention via
     # jax.nn.dot_product_attention (fastest on Ampere+). "chunked" is a
     # custom tiled kernel for pre-Ampere GPUs; "explicit" is a reference.
-    attn_impl: str = "kernel"
+    attn_impl: str = "chunked"
     attn_block_q: int = 512          # query rows per tile
     attn_block_k: int = 512          # key rows per tile
-    remat: bool = True
+    # QK^T output dtype on the chunked path ("fp32" locked protocol default;
+    # "fp16" is the measured V100 trainer setting, reports/v100-throughput.md).
+    attn_logit_dtype: str = "fp32"
+    # True/"all", False/"none", or "global_only" (see model.forward).
+    remat: bool | str = True
 
     def __post_init__(self) -> None:
         expected_loops = {"silly-base": 1, "silly-loop": 4}.get(self.variant)
@@ -213,6 +224,11 @@ class TrainConfig:
             )
         if self.attn_block_q < 1 or self.attn_block_k < 1:
             raise ValueError("attn_block_q/attn_block_k must be >= 1")
+        if self.attn_logit_dtype not in ("fp32", "fp16"):
+            raise ValueError(f"attn_logit_dtype {self.attn_logit_dtype!r} must be fp32|fp16")
+        if isinstance(self.remat, str):
+            if self.remat not in ("all", "global_only", "none"):
+                raise ValueError(f"remat {self.remat!r} must be all|global_only|none")
 
     def with_overrides(self, **kwargs) -> "TrainConfig":
         """Replace nested configs with ``model__dim=...`` style keys."""
@@ -224,6 +240,7 @@ class TrainConfig:
             "keep_last_checkpoints": self.keep_last_checkpoints,
             "attn_impl": self.attn_impl,
             "attn_block_q": self.attn_block_q, "attn_block_k": self.attn_block_k,
+            "attn_logit_dtype": self.attn_logit_dtype,
             "remat": self.remat,
         }
         for key, value in kwargs.items():
@@ -262,18 +279,18 @@ def train_config(
 ) -> TrainConfig:
     """Full locked config for a variant at a phase length.
 
-    ``micro_batch`` is OOM-driven, not a knob: silly-base fits 8 @4096 on V100
-    (16 GB) with kernel path, silly-loop fits 4 (measured in reports/jax-gpu-smoke.md).
-    The anneal (8192) uses 4 for both until measured otherwise
-    (design.md §2 marks the 8192 phase unmeasured).
+    ``micro_batch`` is OOM-driven, not a knob (reports/v100-throughput.md).
+    The anneal (8192) is unmeasured (design.md §2); mb=2 until measured.
     """
     model = model_config(variant, seq_len)
-    # Hardcoded microbatch: silly-base runs mb=8/GPU (kernel path OOMs at 16 on V100);
-    # silly-loop stays mb=4. No CLI knob — change here, not in args.
+    # Microbatch 4/GPU for both variants on the chunked path (measured on
+    # 2xV100, reports/v100-throughput.md): mb=8 OOMs without full remat and
+    # is not faster per token with it. 8192 stays unmeasured; mb=2 is the
+    # conservative anneal setting until it is measured.
     if seq_len >= 8_192:
-        micro_batch = 4
+        micro_batch = 2
     else:
-        micro_batch = 8 if model.n_loops == 1 else 4
+        micro_batch = 4
     # global batch is 1,048,576 tokens in both phases: 256x4096, 128x8192
     global_batch_rows = 256 if seq_len <= 4_096 else 128
     data = DataConfig(

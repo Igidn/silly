@@ -5,8 +5,16 @@ import jax
 import jax.numpy as jnp
 
 from .config import ModelConfig
-from jax.checkpoint_policies import dots_saveable as _DOTS_SAVEABLE
-from jax.checkpoint_policies import nothing_saveable as _NOTHING_SAVEABLE
+
+try:
+    from jax.checkpoint_policies import dots_saveable as _DOTS_SAVEABLE
+except Exception:  # jax 0.12.1: no such module; policy unused on this path
+    _DOTS_SAVEABLE = None
+
+try:
+    from jax.checkpoint_policies import nothing_saveable as _NOTHING_SAVEABLE
+except Exception:
+    _NOTHING_SAVEABLE = None
 
 
 def _get_remat_policy(cfg: ModelConfig):
@@ -570,7 +578,6 @@ def loss_fn(
     attn_logit_dtype: str = "fp32",
     eps: float = 1e-8,
 ):
-    """Weighted next-token CE. ``weight`` already excludes cross-doc targets."""
     num, den = loss_parts(
         params,
         ids,
